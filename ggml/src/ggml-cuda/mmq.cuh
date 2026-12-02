@@ -1019,6 +1019,15 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
 
+static __device__ __forceinline__ void mmq_swizzle_tile(int & it, int & jt, const int nti, const int ntj, const int swizzle_m) {
+    const int s     = it / swizzle_m;
+    const int h     = min(swizzle_m, nti - s*swizzle_m);
+    const int idx_s = (it - s*swizzle_m)*ntj + jt;
+    const int jt_s  = idx_s / h;
+    it = s*swizzle_m + (idx_s - jt_s*h);
+    jt = (s & 1) ? (ntj - 1 - jt_s) : jt_s;
+}
+
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
@@ -1029,7 +1038,7 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntj) {
+        const uint3 ntj, const int swizzle_m) {
 
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool fusion_available = true;
@@ -1085,8 +1094,11 @@ static __global__ void mul_mat_q(
         const int jt = ids_dst ? blockIdx.y : blockIdx.x;
         const int it = ids_dst ? blockIdx.x : blockIdx.y;
 #else
-        const int jt = blockIdx.x;
-        const int it = blockIdx.y;
+        int jt = blockIdx.x;
+        int it = blockIdx.y;
+        if (swizzle_m > 1 && !ids_dst) {
+            mmq_swizzle_tile(it, jt, gridDim.y, gridDim.x, swizzle_m);
+        }
 #endif // defined(GGML_USE_HIP)
 
         // Defaults for regular matrix multiplication:
@@ -1162,14 +1174,19 @@ static __global__ void mul_mat_q(
     while (kbc < kbc_stop && kb0_stop == int(blocks_per_ne00.z)) {
         int tmp = fastdiv(kbc, blocks_per_ne00);
         uint2 tmp2 = fast_div_modulo(tmp, ntj);
-        const int jt = tmp2.y;
+        int jt = tmp2.y;
         tmp = tmp2.x;
         tmp2 = fast_div_modulo(tmp, nchannels_y);
         int zt = tmp2.y;
         tmp = tmp2.x;
         tmp2 = fast_div_modulo(tmp, nsamples_y);
         const int wt = tmp2.y;
-        const int it = tmp2.x;
+        int it = tmp2.x;
+#if !defined(GGML_USE_HIP)
+        if (swizzle_m > 1 && !ids_dst) {
+            mmq_swizzle_tile(it, jt, int(nti), int(ntj.z), swizzle_m);
+        }
+#endif // !defined(GGML_USE_HIP)
 
         // Defaults for regular matrix multiplication:
         int col_low        = jt*J;
@@ -1508,6 +1525,18 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 #endif // defined(GGML_USE_HIP)
     const dim3 block_nums_xy_tiling = rows_innermost ? dim3(nti, args.ntj, ntzw) : dim3(args.ntj, nti, ntzw);
 
+    const size_t l2_cache_size = ggml_cuda_info().devices[id].l2_cache_size;
+    constexpr int64_t y_bytes_num = prec_src1 == GGML_PREC_Q4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
+    constexpr int64_t y_bytes_den = prec_src1 == GGML_PREC_Q4 ? QK_FP4_MMQ : QK8_1_MMQ;
+    const int64_t y_bytes = args.ncols_dst * args.ncols_x * y_bytes_num / y_bytes_den;
+    int swizzle_m_dense = 1;
+    if (!args.ids_dst && nti >= 8 && args.ntj >= 16 &&
+            ((l2_cache_size > 0 && y_bytes > int64_t(l2_cache_size / 2)) || args.ntj > std::max<int64_t>(8, nsm / 4))) {
+        const int64_t x_tile_bytes = std::max<int64_t>(1, int64_t(I_dst) * args.stride_row_x * ggml_type_size(type) * (has_fusion ? 2 : 1));
+        const int64_t max_m_l2 = l2_cache_size > 0 ? int64_t(l2_cache_size / 3) / x_tile_bytes : 16;
+        swizzle_m_dense = int(std::max<int64_t>(8, std::min<int64_t>(16, std::min<int64_t>(nti, std::min<int64_t>(std::max<int64_t>(8, nsm / 4), max_m_l2)))));
+    }
+
     GGML_ASSERT(args.ids_dst || args.nchannels_y % args.nchannels_x == 0);
     GGML_ASSERT(                args.nsamples_y  % args.nsamples_x  == 0);
     const int channel_ratio = args.ids_dst ? 1 : args.nchannels_y / args.nchannels_x;
@@ -1528,7 +1557,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd);
+             ntj_fd, swizzle_m_dense);
         return;
     }
 
@@ -1557,14 +1586,16 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd);
+             ntj_fd, swizzle_m_dense);
         return;
     }
+
+    const int min_tiles_efficiency = swizzle_m_dense > 1 ? 85 : 90;
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
     const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
-    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(stream_k_blocks, nwork);
+    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= min_tiles_efficiency ? ntiles_dst : std::min(stream_k_blocks, nwork);
     if (multi_block_cu && ntiles_dst < nsm) {
         // Use a 512-thread budget per CU when the tiles do not fill the device.
         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
@@ -1584,6 +1615,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     // GCN wave64 already halves the warp count relative to NVIDIA warp32, so halving nwarps again would halve fixup parallelism.
     const int nwarps_fixup = GGML_CUDA_CC_IS_GCN(cc) ? nwarps : nwarps/2;
     const dim3 block_dims_fixup(block_dims.x, nwarps_fixup, block_dims.z);
+    const int swizzle_m_sk = fixup_needed ? 1 : swizzle_m_dense;
 
     mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
         (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
@@ -1591,7 +1623,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntj_fd);
+         ntj_fd, swizzle_m_sk);
 
     if (!fixup_needed) {
         return;

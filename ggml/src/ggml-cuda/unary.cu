@@ -729,11 +729,15 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     const ggml_tensor * unary_src = unary_node->src[0];  // input to the unary op
     const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
 
+    const bool broadcast_other = !ggml_are_same_shape(unary_src, other_src);
+
     GGML_ASSERT(ggml_is_contiguous_1(unary_src));
     GGML_ASSERT(unary_src->nb[0] == ggml_element_size(unary_src));
     GGML_ASSERT(ggml_is_contiguous_1(other_src));
     GGML_ASSERT(other_src->nb[0] == ggml_element_size(other_src));
-    GGML_ASSERT(ggml_are_same_shape(unary_src, other_src));
+    GGML_ASSERT(!broadcast_other ||
+        (ggml_is_contiguous(unary_src) && other_src->ne[0] == unary_src->ne[0] &&
+         other_src->ne[1] == 1 && other_src->ne[2] == 1 && other_src->ne[3] == 1));
 
     GGML_ASSERT(unary_src->type == GGML_TYPE_F32 || unary_src->type == GGML_TYPE_F16 || unary_src->type == GGML_TYPE_BF16);
     GGML_ASSERT(unary_src->type == other_src->type);
@@ -744,7 +748,7 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     const int64_t k  = ggml_nelements(mul_node);
     const int64_t nc = unary_src->ne[0];
     const int64_t unary_stride = unary_src->nb[1];
-    const int64_t other_stride = other_src->nb[1];
+    const int64_t other_stride = broadcast_other ? 0 : other_src->nb[1];
 
     if (unary_src->type == GGML_TYPE_F16) {
         unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,

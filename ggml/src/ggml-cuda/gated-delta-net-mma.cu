@@ -436,7 +436,7 @@ enum class gdn_path {
 
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < 64 ||
+    if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < 32 ||
         a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 || a.n_seqs > INT_MAX / (a.H * 4)) {
         return gdn_path::ar;
     }
@@ -471,13 +471,16 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
          info.cc != GGML_CUDA_CC_BLACKWELL && info.cc != GGML_CUDA_CC_GB10)) {
         return gdn_path::ar;
     }
-    // Value splitting pays off when whole heads leave at least half the SMs idle.
+    // Value splitting pays off when whole heads leave SMs idle.
     if (a.H * a.n_seqs * 2 <= info.nsm) {
         // A grid that already fits in one wave benefits from a larger register budget.
         if (a.H * a.n_seqs * 4 <= info.nsm) {
             return init<16, 32, 1>(device) ? gdn_path::slice32_one_block : gdn_path::ar;
         }
         return init<16, 32, 2>(device) ? gdn_path::slice32_two_blocks : gdn_path::ar;
+    }
+    if (a.H * a.n_seqs <= info.nsm && init<16, 64>(device)) {
+        return gdn_path::slice64;
     }
     return init<16, 128>(device) ? gdn_path::whole_head : gdn_path::ar;
 #endif // GGML_USE_HIP
@@ -505,6 +508,8 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cuda
         gdn_single<16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
     } else if (path == gdn_path::slice32_one_block) {
         gdn_single<16, 32, 1><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
+    } else if (path == gdn_path::slice64) {
+        gdn_single<16, 64><<<a.H * a.n_seqs * 2, dim3(32, 8), sizeof(shared<16, 64>), stream>>>(a);
     } else {
         gdn_single<16, 128><<<a.H * a.n_seqs, dim3(32, 8), sizeof(shared<16, 128>), stream>>>(a);
     }

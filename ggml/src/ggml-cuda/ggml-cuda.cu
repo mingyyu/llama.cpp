@@ -405,9 +405,11 @@ static ggml_cuda_device_info ggml_cuda_init() {
         total_vram += device_vram;
         info.devices[id].integrated = false; // Temporarily disabled due to issues with corrupted output (e.g. #15034)
         info.devices[id].type       = prop.integrated ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;
-        info.devices[id].nsm        = prop.multiProcessorCount;
-        info.devices[id].smpb       = prop.sharedMemPerBlock;
-        info.devices[id].warp_size  = prop.warpSize;
+        info.devices[id].nsm           = prop.multiProcessorCount;
+        info.devices[id].smpb          = prop.sharedMemPerBlock;
+        info.devices[id].l2_cache_size = prop.l2CacheSize;
+        info.devices[id].mem_bw_gbps   = 0.0f;
+        info.devices[id].warp_size     = prop.warpSize;
 
         int supports_coop_launch = 0;
         CUDA_CHECK(cudaDeviceGetAttribute(&supports_coop_launch, cudaDevAttrCooperativeLaunch, physical_id));
@@ -446,9 +448,21 @@ static ggml_cuda_device_info ggml_cuda_init() {
         } else {
             info.devices[id].prefer_fp32_acc = info.devices[physical_id].prefer_fp32_acc;
         }
+        {
+            int mem_clk_khz = 0;
+            int bus_width_bits = 0;
+            if (cudaDeviceGetAttribute(&mem_clk_khz, cudaDevAttrMemoryClockRate, physical_id) == cudaSuccess &&
+                cudaDeviceGetAttribute(&bus_width_bits, cudaDevAttrGlobalMemoryBusWidth, physical_id) == cudaSuccess &&
+                mem_clk_khz > 0 && bus_width_bits > 0) {
+                info.devices[id].mem_bw_gbps = 2.0f * float(mem_clk_khz) * 1e3f * (float(bus_width_bits) / 8.0f) / 1e9f;
+            }
+        }
         GGML_LOG_INFO("  Device %d: %s, compute capability %d.%d, VMM: %s, VRAM: %zu MiB\n",
                       id, prop.name, prop.major, prop.minor, device_vmm ? "yes" : "no",
                       device_vram_mib);
+        GGML_LOG_DEBUG("  Device %d hw: %d SMs, L2 %.1f MiB, peak BW %.1f GB/s, smpbo %zu B\n",
+                       id, info.devices[id].nsm, info.devices[id].l2_cache_size / (1024.0 * 1024.0),
+                       info.devices[id].mem_bw_gbps, info.devices[id].smpbo);
         std::string device_name(prop.name);
         if (device_name == "NVIDIA GeForce MX450") {
             turing_devices_without_mma.push_back({ id, device_name });

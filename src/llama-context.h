@@ -409,6 +409,12 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+    // Dedicated scheduler for n_outputs == 0 in MTP draft contexts so process() and draft() keep persistent graphs.
+    ggml_backend_sched_ptr sched_no_out;
+
+    ggml_backend_sched_t active_sched() const {
+        return (n_outputs == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+    }
 
     sched_params sched_params_cur;
 
@@ -461,7 +467,7 @@ private:
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
-    llm_graph_result * gf_res_prev_active = nullptr;
+    std::array<bool, 2> gf_res_prev_valid = { false, false };
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

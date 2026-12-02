@@ -1488,28 +1488,34 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
 // Min. number of src1 columns (MUL_MAT_ID: tokens) for the few-row MMQ, 0 if it is not used for this type, GPU and row length.
 // fp4: NVFP4 with 4-bit src1 (only when requested, see mmq_few_use_fp4).
-static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_t ne00, const bool has_ids, const bool fp4) {
+static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_t ne00, const int64_t ne01, const bool has_ids, const bool fp4) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
+    GGML_UNUSED(ne01);
     return 0;
 #endif // GGML_CUDA_FORCE_CUBLAS
 
     if (mmq_few_use_wmma(cc)) {
+        GGML_UNUSED(ne01);
         return has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K ? 0 : mmq_few_wmma_ncols_range(type, cc).x;
     }
 
     // NVIDIA Ampere to Blackwell
     if (!ampere_mma_available(cc) || cc >= GGML_CUDA_CC_RUBIN) {
+        GGML_UNUSED(ne01);
         return 0;
     }
     // on DGX Spark the kernel needs its L2 prefetch, which is only in the DGX Spark device code
     if (cc == GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10) {
+        GGML_UNUSED(ne01);
         return 0;
     }
     // with fewer than 8 units of 256 values per row the warps idle, MMVQ and MMQ are better there (MUL_MAT_ID splits the rows instead)
     if (mmq_few_unit_size(type) == 0 || (!has_ids && ne00 < 8*QK_K)) {
+        GGML_UNUSED(ne01);
         return 0;
     }
     if (has_ids && !mmq_few_id_supported(type)) {
+        GGML_UNUSED(ne01);
         return 0;
     }
     // NVFP4: only on Blackwell (cc 12.x), tuned on RTX 5090 and DGX Spark
@@ -1527,6 +1533,27 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     }
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return get_mmvq_mmid_max_batch(type, cc) + 1;
+    }
+    if (cc == GGML_CUDA_CC_BLACKWELL) {
+        const auto & info = ggml_cuda_info().devices[ggml_cuda_get_device()];
+        const int64_t nblocks = (ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS;
+        // Sub-flagship Blackwell (e.g. GB203) hits MMVQ's per-column decode ceiling sooner once rows saturate SMs.
+        if (info.mem_bw_gbps > 0.0f && info.mem_bw_gbps < 1200.0f && nblocks >= info.nsm) {
+            switch (type) {
+                case GGML_TYPE_Q3_K:
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
+                case GGML_TYPE_Q6_K:
+                case GGML_TYPE_Q8_0:
+                case GGML_TYPE_IQ4_NL:
+                    return 2;
+                case GGML_TYPE_IQ3_S:
+                case GGML_TYPE_IQ4_XS:
+                    return 3;
+                default:
+                    return 0;
+            }
+        }
     }
     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
         case GGML_TYPE_Q3_K:   return 3;
@@ -1549,7 +1576,7 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         return false;
     }
     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
-    const int  min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
+    const int  min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], src0->ne[1], ids != nullptr, fp4);
     if (min_ncols == 0 || ncols < min_ncols || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
         return false;
     }

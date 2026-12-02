@@ -1351,6 +1351,8 @@ struct ggml_cuda_device_info {
         bool    vmm;                            // virtual memory support
         size_t  vmm_granularity;                // granularity of virtual memory
         size_t  total_vram;
+        int     l2_cache_size;                  // L2 cache size in bytes
+        float   mem_bw_gbps;                    // peak theoretical DRAM bandwidth in GB/s (0 if unavailable)
         int     warp_size;                      // Number of threads in a dispatch
         bool    supports_cooperative_launch;    // whether cooperative launch is supported
         bool    prefer_fp32_acc;                // prefer BF16 inputs with FP32 accumulation for quantized cuBLAS
