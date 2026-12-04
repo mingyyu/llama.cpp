@@ -1167,6 +1167,24 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
+    // scale_out*sigmoid(post) as the hc_post weights (qwen4exp hc_combine with merged down_inject)
+    std::initializer_list<enum ggml_op> hc_post_gate3_ops = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+    if (is_equal(hc_post_gate3_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
+        const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
+
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 2, 1}}) &&
+            ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+            ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+            sigmoid->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(sigmoid->src[0], scale_out)) {
+            int out_nodes[] = { node_idx + 2 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -1968,10 +1986,10 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     return n - 1;
 }
 
-// Matches {RMS_NORM, MUL, [VIEW], UNARY(SILU), MUL} for gated RMS norm (e.g. build_norm_gated).
+// Matches {RMS_NORM, MUL, [VIEW], UNARY(SILU|SIGMOID), MUL} for gated RMS norm (e.g. build_norm_gated).
 static bool ggml_cuda_match_norm_mul_silu(
         const ggml_cgraph * cgraph, int node_idx, int & n_nodes,
-        ggml_tensor *& gate_src, ggml_tensor *& mul_w, ggml_tensor *& mul_out) {
+        ggml_tensor *& gate_src, ggml_tensor *& mul_w, ggml_tensor *& mul_out, enum ggml_unary_op & gate_op) {
     if (node_idx + 3 >= cgraph->n_nodes) {
         return false;
     }
@@ -1999,7 +2017,11 @@ static bool ggml_cuda_match_norm_mul_silu(
     mul_out                  = cgraph->nodes[silu_idx + 1];
     n_nodes                  = silu_idx + 2 - node_idx;
 
-    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || mul_out->op != GGML_OP_MUL) {
+    if (silu->op != GGML_OP_UNARY || mul_out->op != GGML_OP_MUL) {
+        return false;
+    }
+    gate_op = ggml_get_unary_op(silu);
+    if (gate_op != GGML_UNARY_OP_SILU && gate_op != GGML_UNARY_OP_SIGMOID) {
         return false;
     }
 
@@ -2582,14 +2604,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (node->op == GGML_OP_RMS_NORM) {
-        int           norm_silu_nodes = 0;
-        ggml_tensor * gate_src        = nullptr;
-        ggml_tensor * mul_w           = nullptr;
-        ggml_tensor * mul_out         = nullptr;
-        if (ggml_cuda_match_norm_mul_silu(cgraph, i, norm_silu_nodes, gate_src, mul_w, mul_out)) {
+        int                norm_silu_nodes = 0;
+        ggml_tensor *      gate_src        = nullptr;
+        ggml_tensor *      mul_w           = nullptr;
+        ggml_tensor *      mul_out         = nullptr;
+        enum ggml_unary_op gate_op         = GGML_UNARY_OP_SILU;
+        if (ggml_cuda_match_norm_mul_silu(cgraph, i, norm_silu_nodes, gate_src, mul_w, mul_out, gate_op)) {
             int out_nodes[] = { i + norm_silu_nodes - 1 };
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, norm_silu_nodes, out_nodes, 1)) {
-                ggml_cuda_op_rms_norm_mul_silu_fused(*cuda_ctx, node, mul_w, gate_src, mul_out);
+                ggml_cuda_op_rms_norm_mul_silu_fused(*cuda_ctx, node, mul_w, gate_src, mul_out, gate_op);
                 return norm_silu_nodes - 1;
             }
         }
@@ -2630,6 +2653,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1], node->src[0]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
@@ -2701,15 +2729,43 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
 
         if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM) {
-            int           norm_silu_nodes = 0;
-            ggml_tensor * gate_src        = nullptr;
-            ggml_tensor * mul_w           = nullptr;
-            ggml_tensor * mul_out         = nullptr;
-            if (ggml_cuda_match_norm_mul_silu(cgraph, i, norm_silu_nodes, gate_src, mul_w, mul_out)) {
+            int                norm_silu_nodes = 0;
+            ggml_tensor *      gate_src        = nullptr;
+            ggml_tensor *      mul_w           = nullptr;
+            ggml_tensor *      mul_out         = nullptr;
+            enum ggml_unary_op gate_op         = GGML_UNARY_OP_SILU;
+            if (ggml_cuda_match_norm_mul_silu(cgraph, i, norm_silu_nodes, gate_src, mul_w, mul_out, gate_op)) {
                 add_alloc_deps(i, i + norm_silu_nodes - 1);
                 i += norm_silu_nodes - 1;
                 continue;
             }
+        }
+
+        if (i + 3 < cgraph->n_nodes && cgraph->nodes[i]->op == GGML_OP_SCALE &&
+                cgraph->nodes[i + 3]->op == GGML_OP_DSV4_HC_POST &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i + 3 }) &&
+                ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}, {3, 2, 2}}) &&
+                ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+                ggml_get_op_params_f32(cgraph->nodes[i], 1) == 0.0f &&
+                ggml_get_op_params_f32(cgraph->nodes[i + 2], 1) == 0.0f &&
+                cgraph->nodes[i]->src[0]->type == GGML_TYPE_F32 && cgraph->nodes[i + 2]->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(cgraph->nodes[i]->src[0], cgraph->nodes[i + 2])) {
+            add_alloc_deps(i, i + 3);
+            i += 3;
+            continue;
+        }
+
+        if (i + 2 < cgraph->n_nodes && cgraph->nodes[i]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_POST &&
+                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i + 2 }) &&
+                ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 2, 1}}) &&
+                ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&
+                ggml_get_op_params_f32(cgraph->nodes[i + 1], 1) == 0.0f &&
+                cgraph->nodes[i]->src[0]->type == GGML_TYPE_F32 && cgraph->nodes[i + 1]->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(cgraph->nodes[i]->src[0], cgraph->nodes[i + 1])) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
         }
 
         if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||

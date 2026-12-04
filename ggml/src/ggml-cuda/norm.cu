@@ -123,7 +123,8 @@ static __device__ __forceinline__ void rms_norm_store4(T * dst, const int i, con
 }
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
-template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, bool do_gate_silu = false>
+// gate_op: 0 = none, 1 = silu, 2 = sigmoid
+template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, int gate_op = 0>
 static __global__ void rms_norm_f32(const T *     x,
                                     T *           dst,
                                     const int     ncols,
@@ -161,7 +162,7 @@ static __global__ void rms_norm_f32(const T *     x,
 
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
-    static_assert(!do_gate_silu || (do_multiply && !do_add && !do_scale), "gate_silu requires multiply without add or scale");
+    static_assert(gate_op == 0 || (do_multiply && !do_add && !do_scale), "gate_op requires multiply without add or scale");
 
     extern __shared__ float s_sum[];
 
@@ -190,7 +191,7 @@ static __global__ void rms_norm_f32(const T *     x,
             }
 
             [[maybe_unused]] const T * gatec = nullptr;
-            if constexpr (do_gate_silu) {
+            if constexpr (gate_op != 0) {
                 gatec = gate + sample*gate_stride_sample + channel*gate_stride_channel + row*gate_stride_row;
             }
 
@@ -224,12 +225,18 @@ static __global__ void rms_norm_f32(const T *     x,
                             r.z *= m.z;
                             r.w *= m.w;
                         }
-                        if constexpr (do_gate_silu) {
+                        if constexpr (gate_op == 1) {
                             const float4 g = rms_norm_load4(gatec, i);
                             r.x *= g.x / (1.0f + expf(-g.x));
                             r.y *= g.y / (1.0f + expf(-g.y));
                             r.z *= g.z / (1.0f + expf(-g.z));
                             r.w *= g.w / (1.0f + expf(-g.w));
+                        } else if constexpr (gate_op == 2) {
+                            const float4 g = rms_norm_load4(gatec, i);
+                            r.x *= 1.0f / (1.0f + expf(-g.x));
+                            r.y *= 1.0f / (1.0f + expf(-g.y));
+                            r.z *= 1.0f / (1.0f + expf(-g.z));
+                            r.w *= 1.0f / (1.0f + expf(-g.w));
                         }
                         if constexpr (do_add) {
                             const float4 a = rms_norm_load4(addc, i);
@@ -267,10 +274,14 @@ static __global__ void rms_norm_f32(const T *     x,
                         const int mul_col = fastmodulo(col, mul_ncols_packed);
                         const int add_col = fastmodulo(col, add_ncols_packed);
                         dstc[col]         = ggml_cuda_cast<T>(scale * xi * mulc[mul_col] + ggml_cuda_cast<float>(addc[add_col]));
-                    } else if constexpr (do_multiply && do_gate_silu) {
+                    } else if constexpr (do_multiply && gate_op == 1) {
                         const int mul_col = fastmodulo(col, mul_ncols_packed);
                         const float gv    = ggml_cuda_cast<float>(gatec[col]);
                         dstc[col]         = ggml_cuda_cast<T>(scale * xi * mulc[mul_col] * (gv / (1.0f + expf(-gv))));
+                    } else if constexpr (do_multiply && gate_op == 2) {
+                        const int mul_col = fastmodulo(col, mul_ncols_packed);
+                        const float gv    = ggml_cuda_cast<float>(gatec[col]);
+                        dstc[col]         = ggml_cuda_cast<T>(scale * xi * mulc[mul_col] * (1.0f / (1.0f + expf(-gv))));
                     } else if constexpr (do_multiply) {
                         const int mul_col = fastmodulo(col, mul_ncols_packed);
                         dstc[col]         = ggml_cuda_cast<T>(scale * xi * mulc[mul_col]);
@@ -513,7 +524,7 @@ static void group_norm_f32_cuda(
     do { \
         const dim3 block_dims(BLOCK_SIZE, 1, 1); \
         const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
-        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, do_gate_silu>, launch_params, \
+        ggml_cuda_kernel_launch(rms_norm_f32<T, BLOCK_SIZE, VPT, VEC, do_multiply, do_add, do_scale, T_add, gate_op>, launch_params, \
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, \
             mul, mul_stride_row, mul_stride_channel, mul_stride_sample, \
             mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, \
@@ -522,7 +533,7 @@ static void group_norm_f32_cuda(
             gate, gate_stride_row, gate_stride_channel, gate_stride_sample); \
     } while (0)
 
-template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, bool do_gate_silu = false, typename T>
+template <bool do_multiply, bool do_add, bool do_scale, typename T_add = float, int gate_op = 0, typename T>
 static void rms_norm_f32_dispatch(
         const dim3     blocks_num,
         const ggml_tensor * x_t,   T * dst,       const int ncols, const int nchannels, const int nsamples,
@@ -535,7 +546,7 @@ static void rms_norm_f32_dispatch(
         const ggml_tensor * gate_t = nullptr, const int64_t gate_stride_row = 0, const int64_t gate_stride_channel = 0, const int64_t gate_stride_sample = 0) {
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
-    static_assert(!do_gate_silu || (do_multiply && !do_add && !do_scale), "gate_silu requires multiply without add or scale");
+    static_assert(gate_op == 0 || (do_multiply && !do_add && !do_scale), "gate_op requires multiply without add or scale");
 
     const T     * x    = (const T *) x_t->data;
     const float * mul  = mul_t ? (const float *) mul_t->data : nullptr;
@@ -553,7 +564,7 @@ static void rms_norm_f32_dispatch(
         vec = vec && add_ncols_packed.z == (uint32_t) ncols
             && ggml_cuda_is_aligned(add_t, 4*sizeof(T_add));
     }
-    if constexpr (do_gate_silu) {
+    if constexpr (gate_op != 0) {
         vec = vec && ggml_cuda_is_aligned(gate_t, 4*sizeof(T));
     }
 
@@ -1015,7 +1026,9 @@ void ggml_cuda_op_rms_norm_mul_silu_fused(ggml_backend_cuda_context & ctx,
                                           ggml_tensor *               dst,
                                           ggml_tensor *               mul_tensor,
                                           ggml_tensor *               gate_src,
-                                          ggml_tensor *               out_tensor) {
+                                          ggml_tensor *               out_tensor,
+                                          enum ggml_unary_op          gate_op) {
+    GGML_ASSERT(gate_op == GGML_UNARY_OP_SILU || gate_op == GGML_UNARY_OP_SIGMOID);
     const ggml_tensor * rms_norm_src = dst->src[0];
     float               eps          = 0.0f;
     memcpy(&eps, dst->op_params, sizeof(float));
@@ -1063,12 +1076,21 @@ void ggml_cuda_op_rms_norm_mul_silu_fused(ggml_backend_cuda_context & ctx,
     const uint3 mul_nsamples_packed  = init_fastdiv_values(mul_src->ne[3]);
 
     rms_norm_launch_typed(out_tensor, [&](auto * dst_d) {
-        rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, /*do_gate_silu*/true>(
-            blocks_num, rms_norm_src, dst_d, ne00, ne02, ne03, s01, s02, s03, eps,
-            mul_src, mul_s01, mul_s02, mul_s03,
-            mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
-            nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed,
-            stream, 1.0f, gate_src, gate_s01, gate_s02, gate_s03);
+        if (gate_op == GGML_UNARY_OP_SIGMOID) {
+            rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, /*gate_op*/2>(
+                blocks_num, rms_norm_src, dst_d, ne00, ne02, ne03, s01, s02, s03, eps,
+                mul_src, mul_s01, mul_s02, mul_s03,
+                mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+                nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed,
+                stream, 1.0f, gate_src, gate_s01, gate_s02, gate_s03);
+        } else {
+            rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, /*gate_op*/1>(
+                blocks_num, rms_norm_src, dst_d, ne00, ne02, ne03, s01, s02, s03, eps,
+                mul_src, mul_s01, mul_s02, mul_s03,
+                mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
+                nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed,
+                stream, 1.0f, gate_src, gate_s01, gate_s02, gate_s03);
+        }
     });
 }
 

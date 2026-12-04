@@ -22,7 +22,8 @@ void ggml_cuda_op_rms_norm_mul_silu_fused(ggml_backend_cuda_context & ctx,
                                           ggml_tensor *               dst,
                                           ggml_tensor *               mul_tensor,
                                           ggml_tensor *               gate_src,
-                                          ggml_tensor *               out_tensor);
+                                          ggml_tensor *               out_tensor,
+                                          enum ggml_unary_op          gate_op = GGML_UNARY_OP_SILU);
 
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
