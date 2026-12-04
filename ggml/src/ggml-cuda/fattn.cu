@@ -224,17 +224,21 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 #endif // !defined(GGML_USE_MUSA)
 }
 
-static bool ggml_cuda_fattn_mma_kvq_decode(const ggml_tensor * dst) {
+static bool ggml_cuda_fattn_mma_kvq_supported(const int cc, const ggml_tensor * dst, const int ncols2) {
+    if (!turing_mma_available(cc) || ncols2 != 8) {
+        return false;
+    }
     if (dst->src[5] != nullptr || ggml_flash_attn_ext_bias_is_indexed(dst)) {
         return false;
     }
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    if (Q->ne[1] != 1 || K->ne[0] != V->ne[0] || K->type != V->type) {
+    if (K->ne[0] != V->ne[0] || K->type != V->type) {
         return false;
     }
-    if (K->ne[0] != 64 && K->ne[0] != 128 && K->ne[0] != 256) {
+    const bool head_ok = K->ne[0] == 256 || ((K->ne[0] == 64 || K->ne[0] == 128) && Q->ne[1] == 1);
+    if (!head_ok) {
         return false;
     }
     const ggml_type kv_type = K->type;
@@ -249,16 +253,39 @@ static bool ggml_cuda_fattn_mma_kvq_decode(const ggml_tensor * dst) {
     return logit_softcap == 0.0f;
 }
 
+template <int DKQ, int DV, int ncols1, int ncols2>
+static void ggml_cuda_flash_attn_ext_mma_f16_dispatch_kvq(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_type kv_type = dst->src[1]->type;
+    if (kv_type == GGML_TYPE_BF16) {
+        ggml_cuda_flash_attn_ext_mma_f16_kvq_case<DKQ, DV, ncols1, ncols2, GGML_TYPE_BF16, GGML_TYPE_BF16>(ctx, dst);
+    } else if (kv_type == GGML_TYPE_Q8_0) {
+        ggml_cuda_flash_attn_ext_mma_f16_kvq_case<DKQ, DV, ncols1, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+    } else if (kv_type == GGML_TYPE_Q4_0) {
+        ggml_cuda_flash_attn_ext_mma_f16_kvq_case<DKQ, DV, ncols1, ncols2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+    } else {
+        GGML_ABORT("unsupported kvq type");
+    }
+}
+
 template <int DKQ, int DV, int ncols2, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const ggml_tensor * Q = dst->src[0];
+    constexpr bool has_kvq_wide = (ncols2 == 8 && DKQ == 256 && DV == 256);
+    constexpr bool has_kvq_dec  = (ncols2 == 8 && DKQ == DV && (DKQ == 64 || DKQ == 128 || DKQ == 256));
+    GGML_UNUSED_VARS(has_kvq_wide, has_kvq_dec);
 
 #if !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
         if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+            if constexpr (has_kvq_wide) {
+                if (ggml_cuda_fattn_mma_kvq_supported(cc, dst, ncols2)) {
+                    ggml_cuda_flash_attn_ext_mma_f16_dispatch_kvq<DKQ, DV, 1, 8>(ctx, dst);
+                    return;
+                }
+            }
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -267,21 +294,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 
     if constexpr (ncols2 <= 8) {
         if (turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
-            if constexpr (ncols2 == 8 && DKQ == DV && (DKQ == 64 || DKQ == 128 || DKQ == 256)) {
-                if (ggml_cuda_fattn_mma_kvq_decode(dst)) {
-                    const ggml_type kv_type = dst->src[1]->type;
-                    if (kv_type == GGML_TYPE_BF16) {
-                        ggml_cuda_flash_attn_ext_mma_f16_kvq_case<DKQ, DV, 1, 8, GGML_TYPE_BF16, GGML_TYPE_BF16>(ctx, dst);
-                        return;
-                    }
-                    if (kv_type == GGML_TYPE_Q8_0) {
-                        ggml_cuda_flash_attn_ext_mma_f16_kvq_case<DKQ, DV, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
-                        return;
-                    }
-                    if (kv_type == GGML_TYPE_Q4_0) {
-                        ggml_cuda_flash_attn_ext_mma_f16_kvq_case<DKQ, DV, 1, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
-                        return;
-                    }
+            if constexpr (has_kvq_dec) {
+                if (ggml_cuda_fattn_mma_kvq_supported(cc, dst, ncols2)) {
+                    ggml_cuda_flash_attn_ext_mma_f16_dispatch_kvq<DKQ, DV, 1, 8>(ctx, dst);
+                    return;
                 }
             }
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8/ncols2, ncols2, type_K, type_V>(ctx, dst);
@@ -291,6 +307,12 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 
     if constexpr (ncols2 <= 16) {
         if (Q->ne[1] <= 16/ncols2) {
+            if constexpr (has_kvq_wide) {
+                if (ggml_cuda_fattn_mma_kvq_supported(cc, dst, ncols2)) {
+                    ggml_cuda_flash_attn_ext_mma_f16_dispatch_kvq<256, 256, 2, 8>(ctx, dst);
+                    return;
+                }
+            }
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 16/ncols2, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -298,10 +320,22 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 
     if (Q->ne[1] <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
             (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
+        if constexpr (has_kvq_wide) {
+            if (ggml_cuda_fattn_mma_kvq_supported(cc, dst, ncols2)) {
+                ggml_cuda_flash_attn_ext_mma_f16_dispatch_kvq<256, 256, 4, 8>(ctx, dst);
+                return;
+            }
+        }
         ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 32/ncols2, ncols2, type_K, type_V>(ctx, dst);
         return;
     }
 
+    if constexpr (has_kvq_wide) {
+        if (ggml_cuda_fattn_mma_kvq_supported(cc, dst, ncols2)) {
+            ggml_cuda_flash_attn_ext_mma_f16_dispatch_kvq<256, 256, 8, 8>(ctx, dst);
+            return;
+        }
+    }
     ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2, type_K, type_V>(ctx, dst);
 }
 
@@ -833,7 +867,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
         if (can_use_vector_kernel) {
-            const bool mma_kvq_decode = gqa_opt_applies && gqa_ratio > 4 && ggml_cuda_fattn_mma_kvq_decode(dst);
+            const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+            const bool mma_kvq = gqa_opt_applies && ggml_cuda_fattn_mma_kvq_supported(cc, dst, ncols2);
             if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
                 // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4
                 const bool sparse_decode = gqa_opt_applies && gqa_ratio > 4 &&
@@ -844,11 +879,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     (gqa_ratio >= 4 || (cc >= GGML_CUDA_CC_BLACKWELL && gqa_ratio >= 2 && Q->ne[0] >= 256));
                 const bool non_f16_native_vec = !is_f16_kv &&
                     ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
-                if (!sparse_decode && !mma_kvq_decode && cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] == 1 && Q->ne[3] == 1 &&
+                if (!sparse_decode && !mma_kvq && cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] == 1 && Q->ne[3] == 1 &&
                         (non_f16_native_vec || !mma_gqa_decode)) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
-            } else if (!mma_kvq_decode) {
+            } else if (!mma_kvq) {
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                     if (Q->ne[1] <= 2) {
                         return BEST_FATTN_KERNEL_VEC;
@@ -948,10 +983,16 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
-        case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
             break;
+        case BEST_FATTN_KERNEL_MMA_F16: {
+            const int cc = ggml_cuda_info().devices[device].cc;
+            const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+            const bool uses_kvq = ggml_cuda_fattn_mma_kvq_supported(cc, dst, ncols2);
+            need_f16_K = !uses_kvq;
+            need_f16_V = !uses_kvq;
+        } break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
