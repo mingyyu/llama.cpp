@@ -1,3 +1,63 @@
+<div align="center">
+
+## Blackwell (`sm_120`) + Qwen4-35B-A3B Fork
+
+**Optimized fork of `llama.cpp` for [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) on NVIDIA Blackwell (`sm_120`) GPUs**
+
+[![GPU Arch](https://img.shields.io/badge/NVIDIA-Blackwell_sm__120-76B900?style=flat-square&logo=nvidia)](https://github.com/mingyyu/llama.cpp/tree/blackwell-gb203-opt)
+[![Model](https://img.shields.io/badge/Model-Qwen4--35B--A3B-blue?style=flat-square)](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+[![CUDA](https://img.shields.io/badge/CUDA-13.3-green?style=flat-square)](docs/build.md)
+[![Upstream Base](https://img.shields.io/badge/upstream-59b716523-grey?style=flat-square)](https://github.com/ggml-org/llama.cpp/commit/59b716523)
+
+</div>
+
+This fork (`blackwell-gb203-opt`) adds targeted CUDA optimizations for **NVIDIA Blackwell (`sm_120` / GB203)** and **Qwen4's hybrid GDN + QSA architecture**:
+
+* **Native Quantized-KV Sparse & Wide FlashAttention (`DKQ=256`, `Q8_0`/`Q4_0`/`BF16`):** Eliminates mainline's full-context F16 KV compute buffer copies (`-264 MiB` at 128K `q8_0`, `-520 MiB` at 256K `q4_0`) and avoids dequantizing the entire KV cache on every sparse QSA decode/prefill step.
+* **Qwen4 Op Fusion & Vectorization:** Fuses GDN sigmoid output-gated RMS-norm (`30` layers) and 3-op `dsv4_hc_post` residual injections (`80` sites), with `float4`-vectorized `dsv4_hc_pre`/`post` kernels.
+* **Blackwell `sm_120` Core Tuning:** Optimized MMQ, MMVQ, Gated Delta Net (`GDN`), and quantization kernels tuned for `sm_120` laptops and desktops.
+
+### Mainline vs This Fork (`Qwen4-35B-A3B-UD-IQ4_NL`, RTX 5090 Laptop GPU 24 GB)
+
+Measured back-to-back with `llama-bench` (`-ot per_layer_token_embd=CPU -ngl 999 -fa 1 -ctk q8_0 -ctv q8_0 -r 3`):
+
+| Test | Mainline (`59b716523`) | This Fork (`6e4c52543`) | Speedup |
+| --- | ---: | ---: | ---: |
+| `pp512` (prefill) | `2137.49 +/- 593.47 t/s` | **`4029.13 +/- 73.85 t/s`** | **+88.5%** (`1.89x`) |
+| `pp2048` (prefill) | `2612.53 +/- 17.36 t/s` | **`3464.65 +/- 155.99 t/s`** | **+32.6%** (`1.33x`) |
+| `tg128` (`d = 0`) | `107.51 +/- 2.85 t/s` | `105.73 +/- 6.06 t/s` | parity |
+| `tg128 @ d = 16384` | `91.95 +/- 3.13 t/s` | **`102.69 +/- 3.62 t/s`** | **+11.7%** (`1.12x`) |
+| `tg128 @ d = 65536` | `65.24 +/- 3.64 t/s` | **`96.01 +/- 0.27 t/s`** | **+47.2%** (`1.47x`) |
+| `tg128 @ d = 131072` | `48.21 +/- 0.96 t/s` | **`86.28 +/- 0.24 t/s`** | **+79.0%** (`1.79x`) |
+
+* **Zero-spill 24 GB VRAM context limits (`UD-IQ4_NL`, WDDM Windows):**
+  * `q8_0` KV: **`196,608` tokens (192K)** at `-ub 512` (`225 MiB` free), or **`212,992` tokens (208K)** at `-ub 256` (`195 MiB` free) - up from ~176K on mainline.
+  * `q4_0` KV: **`327,680` tokens (320K)** at `-ub 512` (`281 MiB` free), or **`393,216` tokens (384K)** at `-ub 256` (`75 MiB` free) - up from ~256K on mainline.
+
+<details>
+<summary>Reproducible benchmark and server commands</summary>
+
+```sh
+# Benchmark command
+llama-bench -m Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf ^
+  -ot per_layer_token_embd=CPU -ngl 999 -fa 1 -ctk q8_0 -ctv q8_0 -r 3 ^
+  -p 512,2048 -n 128
+
+llama-bench -m Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf ^
+  -ot per_layer_token_embd=CPU -ngl 999 -fa 1 -ctk q8_0 -ctv q8_0 -r 3 ^
+  -p 0 -n 128 -d 16384,65536,131072
+
+# 192K context server (RTX 5090 Laptop 24 GB, multimodal CPU offload)
+llama-server -m Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf ^
+  --mmproj mmproj-BF16.gguf --no-mmproj-offload ^
+  -ot per_layer_token_embd=CPU -ngl 999 -fa on -c 196608 -b 2048 -ub 512 ^
+  -ctk q8_0 -ctv q8_0 --jinja
+```
+
+</details>
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
